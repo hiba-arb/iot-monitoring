@@ -14,7 +14,7 @@ ANOMALY_TITLES = {**{k: f"{k} — {m['nom']}" for k, m in SENSORS.items()}, "inc
 _CELL = {"fontFamily": "Inter, Roboto, Arial, sans-serif", "fontSize": 13, "padding": "8px 10px", "textAlign": "left",
          "border": "none", "borderBottom": "1px solid #E2E8F0", "maxWidth": 420, "overflow": "hidden",
          "textOverflow": "ellipsis"}
-_HEAD = {"backgroundColor": "#F4F6FA", "fontWeight": "600", "color": "#334155"}
+_HEAD = {"backgroundColor": "#F1F5F9", "fontWeight": "600", "color": "#334155"}
 
 
 def table(id_, columns, page_size=10):
@@ -182,16 +182,6 @@ def panel_admin():
              html.Div(id="adm-user-msg")),
         card("Envoi des e-mails",
              html.Div(id="adm-smtp-state", className="muted"),
-             html.Div(className="form-grid", children=[
-                 field("Adresse d'envoi", dcc.Input(id="adm-smtp-email", type="email", className="input")),
-                 field("Mot de passe (d'application)", dcc.Input(id="adm-smtp-pass", type="password", className="input")),
-                 field("Serveur SMTP", dcc.Input(id="adm-smtp-server", type="text", className="input")),
-                 field("Port", dcc.Input(id="adm-smtp-port", type="number", className="input")),
-                 field("E-mail de test à", dcc.Input(id="adm-test-to", type="email", className="input"))]),
-             html.Div(className="row", children=[
-                 html.Button("Enregistrer SMTP", id="btn-smtp-save", className="btn"),
-                 html.Button("Envoyer un e-mail de test", id="btn-smtp-test", className="btn ghost")]),
-             html.Div(id="adm-smtp-msg"),
              html.Div("Historique des envois", className="card-title sub"),
              table("tbl-notif", vw.NOTIF_COLS, 10))])
 
@@ -214,7 +204,7 @@ def main_view():
             html.Div(className="progress", children=[html.Div(id="progress-bar", className="progress-bar")]),
             html.Div(id="clock", className="clock")]),
         dcc.Tabs(id="tabs", value="monitor", children=[],
-                 colors={"border": "#E2E8F0", "primary": "#1677FF", "background": "#F4F6FA"}),
+                 colors={"border": "#DCE3EC", "primary": "#1D4ED8", "background": "#F8FAFC"}),
         html.Div(className="content", children=[panel_monitor(), panel_quality(), panel_windows(),
                                                 panel_alerts(), panel_compare(), panel_admin()])])
 

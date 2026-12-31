@@ -266,18 +266,16 @@ def export_journal(n, token):
 # ---------------------------------------------------------------- Administration
 @app.callback(Output("adm-params", "data"), Output("adm-win", "value"), Output("adm-ordre", "value"),
               Output("adm-abs", "value"), Output("adm-notif-rec", "value"),
-              Output("adm-smtp-email", "value"), Output("adm-smtp-server", "value"), Output("adm-smtp-port", "value"),
               Output("tbl-users", "data"), Output("adm-user", "options"),
               Input("tabs", "value"), Input("session", "data"))
 def admin_fill(tab, token):
     if tab != "admin":
         raise PreventUpdate
     need_admin(token)
-    cfg, smtp = SETTINGS.get(), NOTIFIER.smtp() or {}
+    cfg = SETTINGS.get()
     users = USERS.list_users()
     return (vw.params_edit_rows(cfg["params"]), cfg["window"], cfg["ordre"],
             ["oui"] if cfg["abs_sig"] else [], ["oui"] if cfg["notify_recovery"] else [],
-            smtp.get("email", ""), smtp.get("smtp", ""), smtp.get("smtp_port", 587),
             vw.users_rows(users), [{"label": f"{u['username']} ({u['statut']})", "value": u["username"]} for u in users])
 
 
@@ -328,36 +326,20 @@ def user_actions(n1, n2, n3, n4, username, email, sensors, newpass, token):
             None if (t == "btn-user-delete" and ok) else no_update)
 
 
-@app.callback(Output("adm-smtp-msg", "children"), Input("btn-smtp-save", "n_clicks"), Input("btn-smtp-test", "n_clicks"),
-              State("adm-smtp-email", "value"), State("adm-smtp-pass", "value"), State("adm-smtp-server", "value"),
-              State("adm-smtp-port", "value"), State("adm-test-to", "value"), State("session", "data"),
-              prevent_initial_call=True)
-def smtp_actions(n1, n2, email, pwd, server_, port, test_to, token):
-    need_admin(token)
-    if ctx.triggered_id == "btn-smtp-save":
-        if not (email or "").strip() or not (server_ or "").strip():
-            return status("Renseignez l'adresse d'envoi et le serveur SMTP.", False)
-        NOTIFIER.set_smtp(email, pwd, server_, port)
-        return status("Paramètres SMTP enregistrés (conservés en mémoire tant que le serveur tourne).", True)
-    if not (test_to or "").strip():
-        return status("Indiquez l'adresse du destinataire du test.", False)
-    ok, msg = NOTIFIER.send_test(test_to.strip())
-    return status(msg, ok)
-
-
 @app.callback(Output("tbl-notif", "data"), Output("adm-smtp-state", "children"),
               Output("tbl-users", "data", allow_duplicate=True),
               Output("adm-user", "options", allow_duplicate=True),
               Input("snap", "data"), Input("tabs", "value"), Input("session", "data"),
               State("adm-user", "options"), prevent_initial_call=True)
 def admin_live(snap, tab, token, current_options):
-    """Historique des envois et demandes d'accès : se met à jour seul."""
+    """Historique des envois réels et demandes d'accès : se met à jour seul."""
     if tab != "admin":
         raise PreventUpdate
     need_admin(token)
     cfg = NOTIFIER.smtp()
-    state = (f"Envoi automatique actif (compte {cfg['email']})." if NOTIFIER.configured()
-             else "Envoi automatique inactif : renseignez le SMTP ci-dessous (ou les variables d'environnement).")
+    state = (f"Envoi automatique actif : {cfg['email']} via {cfg['smtp']}:{cfg.get('smtp_port', 587)} (data/smtp.json)."
+             if NOTIFIER.configured()
+             else "Envoi automatique inactif : renseignez data/smtp.json pour activer l'envoi réel.")
     users = USERS.list_users()
     options = [{"label": f"{u['username']} ({u['statut']})", "value": u["username"]} for u in users]
     return (vw.notif_rows(NOTIFIER.log_rows()), state, vw.users_rows(users),

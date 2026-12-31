@@ -1,4 +1,5 @@
 """Envoi AUTOMATIQUE des e-mails d'alerte aux utilisateurs abonnés au capteur concerné."""
+import json
 import os
 import queue
 import smtplib
@@ -7,12 +8,29 @@ from collections import deque
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formatdate
+from pathlib import Path
 
 import pandas as pd
 
 from config import SENSORS
 
 TYPE_LABEL = {"seuil": "Seuil dépassé", "variation": "Variation brusque", "silence": "Capteur silencieux"}
+SMTP_FILE = Path(__file__).parent / "data" / "smtp.json"
+
+
+def file_smtp():
+    """Configuration SMTP persistante dans data/smtp.json (champs vides = inactif)."""
+    try:
+        cfg = json.loads(SMTP_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    email = str(cfg.get("email") or "").strip()
+    password = str(cfg.get("password") or "").strip()
+    server = str(cfg.get("smtp") or "").strip()
+    if email and password and server:
+        return {"email": email, "password": password, "smtp": server,
+                "smtp_port": int(cfg.get("smtp_port") or 587)}
+    return None
 
 
 def env_smtp():
@@ -80,9 +98,9 @@ class Notifier:
         self._q = queue.Queue()
         self._worker = None
 
-    # -- configuration SMTP (en mémoire ; sinon variables d'environnement)
+    # -- configuration SMTP : interface (mémoire) > data/smtp.json > variables d'environnement
     def smtp(self):
-        return self._cfg or env_smtp()
+        return self._cfg or file_smtp() or env_smtp()
 
     def set_smtp(self, email, password, server, port):
         old = self.smtp() or {}
@@ -150,18 +168,3 @@ class Notifier:
             self._log(user["email"], ev["capteur"], name, "Envoyé")
         except Exception as e:  # noqa: BLE001 - on trace l'échec, le flux continue
             self._log(user["email"], ev["capteur"], name, f"Échec : {e}")
-
-    def send_test(self, to):
-        cfg = self.smtp()
-        if not cfg or not cfg.get("password"):
-            return False, "SMTP non configuré."
-        msg = EmailMessage()
-        msg["From"], msg["To"], msg["Subject"] = cfg["email"], to, "[Test] Surveillance IoT"
-        msg.set_content("Ceci est un e-mail de test : l'envoi automatique des alertes fonctionne.")
-        try:
-            self.sender(cfg, msg)
-        except Exception as e:  # noqa: BLE001
-            self._log(to, "—", "Test", f"Échec : {e}")
-            return False, f"Échec de l'envoi : {e}"
-        self._log(to, "—", "Test", "Envoyé")
-        return True, f"E-mail de test envoyé à {to}."

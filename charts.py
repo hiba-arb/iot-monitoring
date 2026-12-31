@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 
 from config import SENSORS
 
-BLUE, AMBER, SLATE, DARK = "#1677FF", "#F59E0B", "#94A3B8", "#334155"
+BLUE, AMBER, SLATE, DARK = "#1D4ED8", "#F59E0B", "#94A3B8", "#334155"
 GREEN, RED, GREY = "#22C55E", "#EF4444", "#CBD5E1"
 TYPE_COLORS = {"seuil": RED, "variation": AMBER, "silence": SLATE}
 PALETTE = px.colors.qualitative.Safe

@@ -307,7 +307,7 @@ class EmailsAutomatiques(unittest.TestCase):
 
     def test_sans_smtp_rien_n_est_envoye_mais_c_est_trace(self):
         n = Notifier(self.users, sender=lambda *a: self.fail("ne doit rien envoyer"), async_send=False)
-        with patch("notifier.env_smtp", return_value=None):
+        with patch("notifier.file_smtp", return_value=None), patch("notifier.env_smtp", return_value=None):
             n.handle(self.res, notify_recovery=False)
         self.assertEqual(len(n.log_rows()), 8)
         self.assertTrue(all("SMTP non configuré" in r["statut"] for r in n.log_rows()))

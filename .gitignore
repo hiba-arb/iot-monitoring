@@ -21,4 +21,5 @@ __pycache__/
 .venv/
 data/users.json
 data/settings.json
+data/smtp.json
 *.tmp
