@@ -11,11 +11,11 @@ TYPE_COLORS = {"seuil": RED, "variation": AMBER, "silence": SLATE}
 PALETTE = px.colors.qualitative.Safe
 
 
-def _base(fig, height=360, legend=True):
+def _base(fig, height=360, legend=True, uirevision=None):
     fig.update_layout(template="plotly_white", height=height, margin=dict(l=10, r=10, t=10, b=10),
                       font=dict(family="Inter, Roboto, Arial, sans-serif", size=12, color="#1E293B"),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", showlegend=legend,
-                      legend=dict(orientation="h", yanchor="top", y=-0.15, x=0))
+                      legend=dict(orientation="h", yanchor="top", y=-0.15, x=0), uirevision=uirevision)
     fig.update_xaxes(automargin=True)
     fig.update_yaxes(automargin=True)
     return fig
@@ -69,7 +69,7 @@ def sensor_detail(res, sid, params):
         fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name=name, line=style,
                                  showlegend=(col == "moyenne"), hoverinfo="skip"))
     fig.update_yaxes(title=unit)
-    return _base(fig, height=380)
+    return _base(fig, height=380, uirevision=sid)
 
 
 def windows_chart(res, sid):
@@ -86,39 +86,45 @@ def windows_chart(res, sid):
                       "absentes %{customdata[1]} · zéros %{customdata[2]}<extra></extra>"))
     fig.update_xaxes(title="N° de fenêtre", dtick=1)
     fig.update_yaxes(title=SENSORS[sid]["unite"])
-    return _base(fig, legend=False, height=300)
+    return _base(fig, legend=False, height=300, uirevision=sid)
 
 
-def compare_trend(res):
-    """Graphique 1 : évolution comparée (indice 0-100 sur la plage observée de chaque capteur)."""
+def compare_trend(res, sensors):
+    """Évolution comparée des capteurs choisis (indice 0-100 sur la plage observée de chacun)."""
+    sel = [s for s in SENSORS if s in (sensors or [])]
+    if not sel:
+        return empty_fig("Sélectionnez au moins un capteur")
     v = res.clean[~res.clean["absent"]]
-    if v.empty:
-        return empty_fig()
     fig = go.Figure()
-    for i, (sid, meta) in enumerate(SENSORS.items()):
-        g = v[v["sensor_id"] == sid]
+    for sid in sel:
+        meta, g = SENSORS[sid], v[v["sensor_id"] == sid]
         if g.empty:
             continue
         lo, hi = g["value"].min(), g["value"].max()
         idx = (g["value"] - lo) / (hi - lo) * 100 if hi > lo else g["value"] * 0 + 50
+        i = list(SENSORS).index(sid)
         fig.add_trace(go.Scatter(x=g["timestamp"], y=idx, mode="lines", name=f"{sid} ({meta['unite']})",
-                                 line=dict(color=PALETTE[i % len(PALETTE)], width=2),
-                                 customdata=g["value"],
+                                 line=dict(color=PALETTE[i % len(PALETTE)], width=2), customdata=g["value"],
                                  hovertemplate="%{x|%H:%M:%S} : %{customdata} " + meta["unite"] + "<extra>" + sid + "</extra>"))
+    if not fig.data:
+        return empty_fig("Aucune mesure pour les capteurs choisis")
     fig.update_yaxes(title="Indice (0 = min observé, 100 = max observé)", range=[-5, 105])
-    return _base(fig, height=380)
+    return _base(fig, height=380, uirevision="|".join(sel))
 
 
-def compare_alerts(res):
-    """Graphique 2 : nombre d'épisodes d'alerte par capteur et par type."""
+def compare_alerts(res, sensors):
+    """Épisodes d'alerte par type, pour les capteurs choisis."""
+    sel = [s for s in SENSORS if s in (sensors or [])]
+    if not sel:
+        return empty_fig("Sélectionnez au moins un capteur")
     j = res.journal
-    counts = (pd.crosstab(j["capteur"], j["type"]) if len(j) else pd.DataFrame())
-    counts = counts.reindex(index=list(SENSORS), fill_value=0)
+    counts = pd.crosstab(j["capteur"], j["type"]) if len(j) else pd.DataFrame()
+    counts = counts.reindex(index=sel, fill_value=0)
     fig = go.Figure()
     for kind in ("seuil", "variation", "silence"):
-        y = counts[kind] if kind in counts.columns else [0] * len(SENSORS)
-        fig.add_trace(go.Bar(x=list(SENSORS), y=y, name=kind.capitalize(), marker_color=TYPE_COLORS[kind],
+        y = counts[kind] if kind in counts.columns else [0] * len(sel)
+        fig.add_trace(go.Bar(x=sel, y=y, name=kind.capitalize(), marker_color=TYPE_COLORS[kind],
                              hovertemplate="%{x} : %{y} épisode(s)<extra>" + kind + "</extra>"))
     fig.update_layout(barmode="stack")
     fig.update_yaxes(title="Épisodes d'alerte", dtick=1, rangemode="tozero")
-    return _base(fig, height=380)
+    return _base(fig, height=380, uirevision="|".join(sel))

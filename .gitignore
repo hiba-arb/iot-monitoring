@@ -16,3 +16,9 @@ rapport_apercu.txt
 rapport_apercu.html
 journal_alertes.csv
 *.log
+__pycache__/
+*.pyc
+.venv/
+data/users.json
+data/settings.json
+*.tmp

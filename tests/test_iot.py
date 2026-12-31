@@ -13,7 +13,6 @@ from alerts import detect_alerts, journal_csv  # noqa: E402
 from analysis import window_stats  # noqa: E402
 from config import default_params  # noqa: E402
 from quality import validate  # noqa: E402
-from report import build_report, make_message  # noqa: E402
 
 T0 = pd.Timestamp("2026-03-02 08:00:00")
 RAW = pl.load_raw(Path(__file__).resolve().parent.parent / "data" / "mesures.csv")
@@ -168,14 +167,242 @@ class ScenarioDeValidation(unittest.TestCase):
         self.assertEqual(n_alertes, sorted(n_alertes))   # jamais de disparition d'épisode au fil du rejeu
 
 
-class Rapport(unittest.TestCase):
-    def test_rapport_et_message(self):
-        rep = build_report(pl.run(RAW))
-        self.assertIn("Mesures reçues : 300", rep["text"])
-        self.assertIn("CO2-01", rep["text"])
-        self.assertIn("1 alerte(s) en cours", rep["subject"])
-        msg = make_message("a@b.com", "c@d.com", rep)
-        self.assertEqual([p.get_filename() for p in msg.iter_attachments()], ["journal_alertes.csv"])
+import json  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+import auth  # noqa: E402
+import views as vw  # noqa: E402
+from notifier import Notifier, build_message  # noqa: E402
+from settings import SettingsStore, params_from_rows  # noqa: E402
+from stream import LiveStream  # noqa: E402
+
+
+def tmp(name):
+    return Path(tempfile.mkdtemp()) / name
+
+
+class Comptes(unittest.TestCase):
+    def setUp(self):
+        self.u = auth.UserStore(tmp("users.json"))
+
+    def test_roles_et_connexion(self):
+        admin, _ = self.u.authenticate("admin", "admin123")
+        simple, _ = self.u.authenticate("ahmed", "ahmed123")
+        self.assertEqual((admin["role"], simple["role"]), ("admin", "utilisateur"))
+        self.assertIsNone(self.u.authenticate("ahmed", "faux")[0])
+        self.assertEqual(sum(1 for x in self.u.list_users() if x["role"] == "utilisateur"), 2)
+
+    def test_mots_de_passe_jamais_en_clair(self):
+        raw = self.u.path.read_text(encoding="utf-8")
+        self.assertNotIn("admin123", raw)
+        self.assertNotIn("ahmed123", raw)
+
+    def test_demande_d_acces_doit_etre_acceptee(self):
+        ok, _ = self.u.register("nadia", "nadia@example.com", "secret1")
+        self.assertTrue(ok)
+        user, err = self.u.authenticate("nadia", "secret1")
+        self.assertIsNone(user)
+        self.assertIn("attente", err)
+        self.u.set_status("nadia", "accepté")
+        self.assertIsNotNone(self.u.authenticate("nadia", "secret1")[0])
+        self.u.set_status("nadia", "refusé")
+        self.assertIn("refusé", self.u.authenticate("nadia", "secret1")[1])
+
+    def test_inscription_validee(self):
+        self.assertFalse(self.u.register("ab", "a@b.com", "secret1")[0])          # identifiant trop court
+        self.assertFalse(self.u.register("nadia", "pas-un-mail", "secret1")[0])   # e-mail invalide
+        self.assertFalse(self.u.register("nadia", "n@b.com", "123")[0])           # mot de passe trop court
+        self.assertFalse(self.u.register("ahmed", "n@b.com", "secret1")[0])       # déjà pris
+
+    def test_session_et_revocation(self):
+        tok = self.u.create_session("ahmed")
+        self.assertEqual(self.u.get_session(tok)["username"], "ahmed")
+        self.u.set_status("ahmed", "refusé")                                       # accès retiré -> session coupée
+        self.assertIsNone(self.u.get_session(tok))
+        self.assertIsNone(self.u.get_session("jeton-invente"))
+        self.assertIsNone(self.u.get_session(None))
+
+    def test_session_expiree(self):
+        tok = self.u.create_session("ahmed")
+        with patch.object(auth.time, "time", return_value=time.time() + auth.SESSION_TTL_S + 5):
+            self.assertIsNone(self.u.get_session(tok))
+
+    def test_blocage_apres_echecs_repetes(self):
+        for _ in range(auth.MAX_FAILS):
+            self.u.authenticate("ahmed", "faux")
+        self.assertIn("Trop de tentatives", self.u.authenticate("ahmed", "ahmed123")[1])
+
+    def test_admin_protege(self):
+        self.assertFalse(self.u.delete_user("admin")[0])
+        self.assertFalse(self.u.set_status("admin", "refusé")[0])
+
+    def test_destinataires_par_capteur(self):
+        names = lambda s: [x["username"] for x in self.u.recipients_for(s)]  # noqa: E731
+        self.assertEqual(names("TEMP-01"), ["admin", "ahmed"])
+        self.assertEqual(names("CO2-01"), ["admin", "salma"])
+        self.u.update_user("ahmed", alert_sensors=["CO2-01"])
+        self.assertEqual(names("TEMP-01"), ["admin"])
+        self.assertEqual(names("CO2-01"), ["admin", "ahmed", "salma"])
+        self.u.set_status("salma", "refusé")                                       # refusé : plus d'e-mail
+        self.assertEqual(names("CO2-01"), ["admin", "ahmed"])
+
+    def test_persistance(self):
+        self.u.update_user("ahmed", email="nouveau@example.com")
+        again = auth.UserStore(self.u.path)
+        self.assertEqual(again.get_user("ahmed")["email"], "nouveau@example.com")
+
+
+class Parametres(unittest.TestCase):
+    def test_modification_persistee_et_version(self):
+        path = tmp("settings.json")
+        st = SettingsStore(path)
+        v0 = st.version
+        p = params_from_rows([{"capteur": "TEMP-01", "seuil_max": "35", "silence_s": ""}], st.get()["params"])
+        st.update(params=p, window=5, ordre="rejeter")
+        self.assertEqual(st.version, v0 + 1)
+        again = SettingsStore(path).get()
+        self.assertEqual(again["params"]["TEMP-01"]["seuil_max"], 35.0)
+        self.assertIsNone(again["params"]["TEMP-01"]["silence_s"])                 # cellule vide = contrôle désactivé
+        self.assertEqual((again["window"], again["ordre"]), (5, "rejeter"))
+        st.update(window=1000)
+        self.assertEqual(st.get()["window"], 100)
+
+    def test_saisie_invalide_ignoree(self):
+        p = params_from_rows([{"capteur": "TEMP-01", "seuil_max": "abc"}])
+        self.assertEqual(p["TEMP-01"]["seuil_max"], 30.0)
+
+
+class EmailsAutomatiques(unittest.TestCase):
+    def setUp(self):
+        self.users = auth.UserStore(tmp("users.json"))
+        self.sent = []
+        self.n = Notifier(self.users, sender=lambda cfg, msg: self.sent.append(msg), async_send=False)
+        self.n.set_smtp("alertes@example.com", "pw", "smtp.example.com", 587)
+        self.res = pl.run(RAW)
+
+    def dest(self):
+        return sorted((str(m["Subject"]), str(m["To"])) for m in self.sent)
+
+    def test_chaque_personne_recoit_les_alertes_de_ses_capteurs(self):
+        self.n.handle(self.res, notify_recovery=False)
+        self.assertEqual(self.dest(), sorted([
+            ("[ALERTE] TEMP-01 · Seuil dépassé", "admin@example.com"), ("[ALERTE] TEMP-01 · Seuil dépassé", "ahmed@example.com"),
+            ("[ALERTE] HUM-01 · Capteur silencieux", "admin@example.com"), ("[ALERTE] HUM-01 · Capteur silencieux", "ahmed@example.com"),
+            ("[ALERTE] PRES-01 · Variation brusque", "admin@example.com"), ("[ALERTE] PRES-01 · Variation brusque", "salma@example.com"),
+            ("[ALERTE] CO2-01 · Capteur silencieux", "admin@example.com"), ("[ALERTE] CO2-01 · Capteur silencieux", "salma@example.com")]))
+
+    def test_aucun_doublon_d_envoi(self):
+        self.n.handle(self.res)
+        n = len(self.sent)
+        self.n.handle(self.res)
+        self.n.handle(self.res)
+        self.assertEqual(len(self.sent), n)
+
+    def test_retour_a_la_normale_optionnel(self):
+        self.n.handle(self.res, notify_recovery=True)
+        retours = [m for m in self.sent if str(m["Subject"]).startswith("[Retour")]
+        self.assertEqual(len(retours), 6)                                          # 3 épisodes résolus x 2 destinataires
+
+    def test_sans_smtp_rien_n_est_envoye_mais_c_est_trace(self):
+        n = Notifier(self.users, sender=lambda *a: self.fail("ne doit rien envoyer"), async_send=False)
+        with patch("notifier.env_smtp", return_value=None):
+            n.handle(self.res, notify_recovery=False)
+        self.assertEqual(len(n.log_rows()), 8)
+        self.assertTrue(all("SMTP non configuré" in r["statut"] for r in n.log_rows()))
+
+    def test_capteur_sans_abonne(self):
+        for u in ("admin", "ahmed", "salma"):
+            self.users.update_user(u, alert_sensors=[])
+        self.n.handle(self.res, notify_recovery=False)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("Aucun utilisateur" in r["statut"] for r in self.n.log_rows()))
+
+    def test_echec_d_envoi_n_arrete_pas_le_flux(self):
+        def boom(cfg, msg):
+            raise OSError("serveur injoignable")
+        n = Notifier(self.users, sender=boom, async_send=False)
+        n.set_smtp("a@example.com", "pw", "smtp.example.com", 587)
+        n.handle(self.res, notify_recovery=False)
+        self.assertTrue(all(r["statut"].startswith("Échec") for r in n.log_rows()))
+
+    def test_contenu_du_message(self):
+        ev = next(e for _, e in __import__("notifier").events_from_journal(self.res.journal) if e["capteur"] == "TEMP-01")
+        m = build_message("a@b.com", {"nom": "Ahmed", "email": "ahmed@example.com"}, ev)
+        self.assertIn("Seuil max 30 dépassé", m.get_content())
+        self.assertIn("Bonjour Ahmed", m.get_content())
+
+
+class FluxEnDirect(unittest.TestCase):
+    def make(self, **kw):
+        users = auth.UserStore(tmp("users.json"))
+        self.sent = []
+        notif = Notifier(users, sender=lambda cfg, msg: self.sent.append(str(msg["To"]) + "|" + str(msg["Subject"])),
+                         async_send=False)
+        notif.set_smtp("a@example.com", "pw", "smtp.example.com", 587)
+        self.settings = SettingsStore(tmp("settings.json"))
+        return LiveStream(RAW, self.settings, notif, **kw), notif
+
+    def test_arrivee_progressive_et_arret_a_la_fin(self):
+        s, _ = self.make(speed=100)
+        self.assertEqual(s.snapshot().pos, 0)
+        s.step(); self.assertEqual(s.snapshot().pos, 100)
+        s.step(); s.step(); s.step()
+        snap = s.snapshot()
+        self.assertEqual((snap.pos, snap.running), (300, False))
+        self.assertEqual(len(snap.res.journal), 4)
+
+    def test_chaque_alerte_est_envoyee_une_seule_fois_pendant_le_direct(self):
+        s, _ = self.make(speed=3)
+        versions = []
+        while s.snapshot().running:
+            s.step(); versions.append(s.snapshot().version)
+            s.snapshot()
+        self.assertEqual(len(self.sent), len(set(self.sent)))                      # aucun doublon
+        self.assertEqual(sum(1 for m in self.sent if "[ALERTE]" in m), 8)
+        self.assertEqual(versions, sorted(versions))
+
+    def test_pause_et_vitesse(self):
+        s, _ = self.make(speed=3)
+        s.toggle(); s.step()
+        self.assertEqual(s.snapshot().pos, 0)                                      # en pause : rien n'arrive
+        s.toggle(); s.set_speed(10); s.step()
+        self.assertEqual(s.snapshot().pos, 10)
+
+    def test_rejouer_reinitialise_et_renvoie(self):
+        s, notif = self.make(speed=300)
+        s.step(); s.snapshot()
+        n1 = len(self.sent)
+        self.assertGreater(n1, 0)
+        s.reset()
+        self.assertEqual(s.snapshot().pos, 0)
+        s.step(); s.snapshot()
+        self.assertEqual(len(self.sent), 2 * n1)
+
+    def test_changement_de_seuil_par_l_admin_se_repercute_pour_tous(self):
+        s, _ = self.make(speed=300)
+        s.step()
+        self.assertIn("seuil", s.snapshot().res.journal["type"].tolist())
+        p = params_from_rows([{"capteur": "TEMP-01", "seuil_max": 40}], self.settings.get()["params"])
+        self.settings.update(params=p)
+        self.assertNotIn("seuil", s.snapshot().res.journal["type"].tolist())
+
+
+class Affichage(unittest.TestCase):
+    def test_anomalies_separees_par_capteur(self):
+        g = vw.anomaly_groups(pl.run(RAW).validated)
+        self.assertEqual(set(g), set(default_params()) | {"inconnu"})
+        self.assertEqual(len(g["inconnu"]), 3)
+        self.assertEqual(sum(len(v) for v in g.values()), 3 + 2 + 1 + 1 + 6 + 1 + 3)  # toutes les anomalies, une seule fois
+        self.assertTrue(all("Capteur (brut)" in r for r in g["inconnu"]))
+        self.assertTrue(all(set(r) == set(vw.ANOMALY_COLS) for r in g["TEMP-01"]))
+
+    def test_tableaux_vides_au_demarrage(self):
+        res = pl.run(RAW, 0)
+        self.assertEqual(vw.journal_rows(res.journal), [])
+        self.assertEqual(vw.window_rows(res.windows), [])
+        self.assertTrue(all(v == [] for v in vw.anomaly_groups(res.validated).values()))
 
 
 if __name__ == "__main__":

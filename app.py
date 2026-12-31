@@ -1,392 +1,384 @@
 """
-Outil de surveillance et d'analyse des données IoT (Dash + Plotly + Pandas)
+Surveillance et analyse des données IoT (Dash + Plotly + Pandas)
 Lancer :  python app.py   puis ouvrir http://127.0.0.1:8050
 
-  Rejeu des 300 mesures (bouton « Rejouer ») -> contrôle qualité (Ex. 1) -> fenêtres min/max/moyenne (Ex. 2)
-  -> alertes seuil / variation / silence configurables (Ex. 3) -> journal d'épisodes, comparaison, export (Ex. 4)
-  -> rapport automatisé par e-mail.
-Architecture : quality / analysis / alerts / pipeline (logique, testée) · charts · report · app (interface).
+Les mesures arrivent en continu côté serveur (flux partagé) ; l'interface ne met à jour que les
+valeurs, tableaux et graphiques. Les e-mails d'alerte partent automatiquement aux utilisateurs concernés.
+Comptes de démonstration : voir README.md
 """
-import json
 import os
-import smtplib
 import socket
-from functools import lru_cache
 from pathlib import Path
 
-import pandas as pd
-from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update
+from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
+from dash.exceptions import PreventUpdate
 
+import auth
 import charts as ch
+import layout as ui
 import pipeline as pl
+import views as vw
 from alerts import journal_csv
-from config import DEFAULT_WINDOW, PARAM_FIELDS, SENSORS, default_params
-from quality import LABELS, quality_summary
-from report import build_report, send_report
+from config import SENSORS
+from notifier import Notifier
+from settings import SettingsStore, params_from_rows
+from stream import LiveStream
 
 BASE = Path(__file__).parent
 DATA_PATH = Path(os.getenv("MESURES_CSV", BASE / "data" / "mesures.csv"))
 if not DATA_PATH.exists():
     import generator
     generator.main()
+
 RAW = pl.load_raw(DATA_PATH)
-N = len(RAW)
+USERS = auth.UserStore()
+SETTINGS = SettingsStore()
+NOTIFIER = Notifier(USERS)
+STREAM = LiveStream(RAW, SETTINGS, NOTIFIER)
 
 app = Dash(__name__, title="Surveillance IoT")
 server = app.server
+app.layout = ui.build_layout()
 
 
-# ---------------------------------------------------------------- Calcul (mis en cache, fonction pure)
-def table_to_params(rows):
-    """Lignes du tableau de paramètres -> {capteur: {champ: float | None}}. Cellule vide = pas de contrôle."""
-    params = default_params()
-    for r in rows or []:
-        sid = r.get("capteur")
-        if sid not in params:
-            continue
-        for f in PARAM_FIELDS:
-            v = r.get(f)
-            try:
-                params[sid][f] = None if v in (None, "") else float(v)
-            except (TypeError, ValueError):
-                pass
-    return params
-
-
-@lru_cache(maxsize=64)
-def _compute(pos, rows_json, win, ordre, abs_sig):
-    params = table_to_params(json.loads(rows_json))
-    return pl.run(RAW, pos, params, win, ordre, abs_sig), params
-
-
-def compute(pos, rows, win, ordre, abs_sig):
-    win = max(int(win or DEFAULT_WINDOW), 1)
-    return _compute(int(pos or 0), json.dumps(rows or [], sort_keys=True), win,
-                    ordre or "réordonner", bool(abs_sig))
-
-
-# ---------------------------------------------------------------- Helpers d'affichage
-def fmt_ts(x):
-    return "—" if pd.isna(x) else f"{x:%d/%m %H:%M:%S}"
-
-
-def fmt_num(x, unit=""):
-    return "—" if pd.isna(x) else f"{x:g}{(' ' + unit) if unit else ''}"
-
-
-def fmt_dur(s):
-    if pd.isna(s):
-        return "—"
-    s = int(s)
-    return f"{s // 60} min {s % 60:02d} s"
-
-
-def kpi(label, value, sub="", tone=""):
-    return html.Div(className=f"kpi {tone}", children=[
-        html.Div(label, className="kpi-label"), html.Div(value, className="kpi-value"),
-        html.Div(sub, className="kpi-sub")])
-
-
-def card(title, fig=None, content=None):
-    body = content if content is not None else dcc.Graph(
-        figure=fig, config={"displaylogo": False, "displayModeBar": False})
-    return html.Div(className="card", children=[html.Div(title, className="card-title"), body])
-
-
+# ---------------------------------------------------------------- Aides
 def status(msg, ok=True):
     return html.Div(msg, className="status " + ("ok" if ok else "err"))
 
 
-def table(df, page_size=10):
-    return dash_table.DataTable(
-        data=df.to_dict("records"), columns=[{"name": c, "id": c} for c in df.columns],
-        page_size=page_size, sort_action="native", style_table={"overflowX": "auto"},
-        style_cell={"fontFamily": "Inter, Roboto, Arial, sans-serif", "fontSize": 13, "padding": "8px 10px",
-                    "textAlign": "left", "border": "none", "borderBottom": "1px solid #E2E8F0",
-                    "maxWidth": 420, "overflow": "hidden", "textOverflow": "ellipsis"},
-        style_header={"backgroundColor": "#F4F6FA", "fontWeight": "600", "color": "#334155"},
-        style_data_conditional=[
-            {"if": {"filter_query": '{Statut} = "en cours"'}, "color": ch.RED, "fontWeight": "600"}])
+def need_user(token):
+    user = USERS.get_session(token)
+    if not user:
+        raise PreventUpdate
+    return user
 
 
-def journal_view(j):
-    return pd.DataFrame({
-        "ID": j["id"], "Capteur": j["capteur"], "Type": j["type"], "Début (alerte)": j["debut"].map(fmt_ts),
-        "Fin (retour normal)": j["fin"].map(fmt_ts), "Statut": j["statut"],
-        "Durée": j["duree_s"].map(fmt_dur), "Valeur": j["valeur_debut"].map(fmt_num), "Détail": j["detail"]})
+def need_admin(token):
+    user = need_user(token)
+    if user["role"] != "admin":
+        raise PreventUpdate
+    return user
 
 
-def friendly(e):
-    txt = str(e)
-    if isinstance(e, smtplib.SMTPAuthenticationError):
-        return ("Identifiants refusés. Avec Gmail, utilisez un « mot de passe d'application » "
-                "(validation en 2 étapes requise), pas votre mot de passe habituel.")
-    if isinstance(e, (socket.gaierror, TimeoutError, ConnectionError, OSError)):
-        return f"Serveur SMTP injoignable ({txt}). Vérifiez le serveur, le port et votre connexion."
-    return f"Erreur : {txt}"
+def kpi_outputs(ids):
+    return [o for i in ids for o in (Output(i, "className"), Output(i + "-v", "children"))]
 
 
-# ---------------------------------------------------------------- Onglets d'analyse
-def tab_monitor(res, params, sensor):
-    kept = int(res.validated["kept"].sum())
-    active = res.journal[res.journal["statut"] == "en cours"]
-    cards = []
-    for s in pl.sensor_states(res).itertuples():
-        if "silence" in s.alertes:
-            cls, txt = "silent", "SILENCE"
-        elif s.alertes:
-            cls, txt = "alert", "ALERTE : " + ", ".join(s.alertes)
-        else:
-            cls, txt = "ok", "OK"
-        cards.append(html.Div(className=f"scard {cls}", children=[
-            html.Div(s.capteur, className="scard-id"), html.Div(s.nom, className="scard-name"),
-            html.Div(fmt_num(s.derniere_valeur, s.unite), className="scard-val"),
-            html.Div(f"dernier signal {fmt_ts(s.dernier_signal)}", className="kpi-sub"),
-            html.Div(txt, className="badge")]))
-    return html.Div([
-        html.Div(className="kpi-row", children=[
-            kpi("Mesures reçues", f"{res.n} / {N}"),
-            kpi("Mesures retenues", str(kept)),
-            kpi("Mesures rejetées", str(res.n - kept), "voir l'onglet Qualité", tone="warn" if res.n - kept else ""),
-            kpi("Alertes en cours", str(len(active)), tone="warn" if len(active) else ""),
-            kpi("Épisodes enregistrés", str(len(res.journal)))]),
-        html.Div(className="scards", children=cards),
-        card(f"Détail : {sensor} — {SENSORS[sensor]['nom']}", ch.sensor_detail(res, sensor, params)),
-        card("Alertes en cours", content=(table(journal_view(active), 5) if len(active)
-                                          else html.Div("Aucune alerte en cours.", className="muted"))),
-    ])
+def K(value, warn=False):
+    return ["kpi warn" if warn else "kpi", str(value)]
 
 
-def tab_quality(res, params, sensor, ordre):
-    v = res.validated
-    summ = quality_summary(v, ordre)
-    summ_view = pd.DataFrame({"Contrôle": summ["controle"], "Anomalies": summ["anomalies"],
-                              "Traitement": summ["traitement"], "État": summ["etat"]})
-    anomalies = v[v["status"] != "valide"]
-    anom_view = pd.DataFrame({
-        "N° reçu": anomalies["seq"], "Capteur (brut)": anomalies["raw_sensor_id"],
-        "Horodatage (brut)": anomalies["raw_timestamp"], "Valeur (brute)": anomalies["raw_value"],
-        "Unité (brute)": anomalies["raw_unit"], "Anomalie": anomalies["status"].map(LABELS),
-        "Décision": anomalies["kept"].map({True: "Conservée", False: "Rejetée"})})
-    kept = int(v["kept"].sum())
-    return html.Div([
-        html.Div(className="kpi-row", children=[
-            kpi("Lignes reçues", str(len(v))), kpi("Retenues", str(kept)),
-            kpi("Rejetées", str(len(v) - kept), tone="warn" if len(v) - kept else ""),
-            kpi("Données absentes", str(int((v["kept"] & v["absent"]).sum())), "champ vide ≠ zéro"),
-            kpi("Vraies valeurs zéro", str(int((v["kept"] & (v["value"] == 0)).sum())), "comptées dans les stats")]),
-        card("Contrôles effectués", content=table(summ_view, 6)),
-        card("Lignes en anomalie", content=table(anom_view, 12) if len(anom_view)
-             else html.Div("Aucune anomalie.", className="muted")),
-    ])
+def flat(*groups):
+    return [x for g in groups for x in g]
 
 
-def tab_windows(res, params, sensor, win):
-    w = res.windows[res.windows["capteur"] == sensor]
-    view = pd.DataFrame({
-        "Fenêtre": w["fenetre"], "Début": w["debut"].map(fmt_ts), "Fin": w["fin"].map(fmt_ts),
-        "Mesures": w["n_mesures"], "Valides": w["n_valides"], "Absentes": w["n_absentes"],
-        "Zéros": w["n_zeros"], "Min": w["minimum"].map(fmt_num), "Max": w["maximum"].map(fmt_num),
-        "Moyenne": w["moyenne"].map(lambda x: "—" if pd.isna(x) else f"{x:.3f}"),
-        "Complète": w["complete"].map({True: "oui", False: "non"})})
-    return html.Div([
-        html.Div(className="note", children=(
-            f"Fenêtres consécutives de {win} mesures par capteur. Une donnée absente est ignorée par "
-            "min/max/moyenne (elle n'est pas remplacée par 0) ; une valeur zéro est une vraie mesure et "
-            "est comptée. Une fenêtre sans aucune valeur affiche « — », jamais 0.")),
-        card(f"Fenêtres de {sensor} : moyenne et étendue min–max", ch.windows_chart(res, sensor)),
-        card("Statistiques par fenêtre", content=table(view, 10)),
-    ])
+# ---------------------------------------------------------------- Connexion / session
+@app.callback(Output("session", "data"), Output("lg-msg", "children"), Output("lg-pass", "value"),
+              Input("btn-login", "n_clicks"), Input("lg-pass", "n_submit"),
+              State("lg-user", "value"), State("lg-pass", "value"), prevent_initial_call=True)
+def login(n_click, n_submit, username, password):
+    user, err = USERS.authenticate(username, password)
+    if not user:
+        return no_update, status(err, False), ""
+    return USERS.create_session(user["username"]), "", ""
 
 
-def tab_alerts(res, params, sensor):
-    j = res.journal
-    n = lambda t: int((j["type"] == t).sum()) if len(j) else 0  # noqa: E731
-    return html.Div([
-        html.Div(className="kpi-row", children=[
-            kpi("Épisodes", str(len(j))), kpi("Seuil", str(n("seuil"))),
-            kpi("Variation brusque", str(n("variation"))), kpi("Silence", str(n("silence"))),
-            kpi("En cours", str(int((j["statut"] == "en cours").sum())) if len(j) else "0")]),
-        card("Journal des alertes (une ligne = un épisode : alerte + retour à la normale)",
-             content=table(journal_view(j), 12) if len(j) else html.Div("Aucune alerte.", className="muted")),
-    ])
-
-
-def tab_compare(res, params, sensor):
-    return html.Div([
-        card("Graphique 1 : évolution comparée des capteurs", ch.compare_trend(res)),
-        card("Graphique 2 : épisodes d'alerte par capteur et par type", ch.compare_alerts(res)),
-    ])
-
-
-TABS = {"monitor": tab_monitor, "quality": tab_quality, "windows": tab_windows,
-        "alerts": tab_alerts, "compare": tab_compare}
-
-
-# ---------------------------------------------------------------- Layout
-def field(label, component):
-    return html.Div(className="field", children=[html.Label(label), component])
-
-
-params_table = dash_table.DataTable(
-    id="params", editable=True, style_table={"overflowX": "auto"},
-    columns=[{"name": "capteur", "id": "capteur", "editable": False},
-             {"name": "nom", "id": "nom", "editable": False},
-             {"name": "unité", "id": "unite", "editable": False}] +
-            [{"name": n, "id": i, "type": "numeric"} for n, i in
-             (("seuil min", "seuil_min"), ("seuil max", "seuil_max"),
-              ("variation max", "variation_max"), ("silence (s)", "silence_s"))],
-    data=[{"capteur": sid, "nom": m["nom"], "unite": m["unite"],
-           **{f: m[f] for f in PARAM_FIELDS}} for sid, m in SENSORS.items()],
-    style_cell={"fontFamily": "Inter, Roboto, Arial, sans-serif", "fontSize": 13, "padding": "6px 10px"},
-    style_header={"backgroundColor": "#F4F6FA", "fontWeight": "600"},
-    style_data_conditional=[{"if": {"column_editable": True}, "backgroundColor": "#F0F7FF"}])
-
-panel_report = html.Div(id="panel-report", className="panel", children=[
-    html.H2("Rapport automatisé par e-mail"),
-    html.P("Aperçu du rapport (état à la position du rejeu), envoyé avec le journal CSV en pièce jointe."),
-    html.Pre(id="report-preview", className="preview"),
-    html.Div(className="form-grid", children=[
-        field("Destinataire(s) (séparés par une virgule)", dcc.Input(id="r-to", type="text", className="input")),
-        field("Adresse d'envoi", dcc.Input(id="r-email", type="email", className="input")),
-        field("Mot de passe (d'application)", dcc.Input(id="r-pass", type="password", className="input")),
-        field("Serveur SMTP", dcc.Input(id="r-smtp", type="text", className="input", value="smtp.gmail.com")),
-        field("Port SMTP", dcc.Input(id="r-port", type="number", className="input", value=587))]),
-    html.Div(className="row", children=[html.Button("Envoyer le rapport", id="btn-send", className="btn")]),
-    dcc.Loading(html.Div(id="send-status")),
-    html.P("Envoi planifié sans interface : voir rapport_auto.py (README).", className="muted"),
-])
-
-app.layout = html.Div(className="page", children=[
-    dcc.Interval(id="tick", interval=400, disabled=True),
-    dcc.Download(id="download"),
-    html.Div(className="header", children=[
-        html.Div([html.H1("Surveillance des données IoT"),
-                  html.P("5 capteurs · rejeu de 300 mesures · alertes · rapports e-mail")]),
-        html.Button("Exporter le journal (CSV)", id="btn-export", className="btn")]),
-    html.Div(className="replay", children=[
-        html.Button("Rejouer", id="btn-replay", className="btn"),
-        html.Button("Pause / Reprendre", id="btn-pause", className="btn ghost"),
-        dcc.Dropdown(id="speed", clearable=False, value=3, style={"width": "190px"},
-                     options=[{"label": "Vitesse lente", "value": 1}, {"label": "Vitesse normale", "value": 3},
-                              {"label": "Vitesse rapide", "value": 10}, {"label": "Très rapide", "value": 30}]),
-        html.Div(className="grow", children=[
-            dcc.Slider(id="pos", min=0, max=N, step=1, value=N, marks={0: "0", N: str(N)},
-                       tooltip={"placement": "bottom"})]),
-        html.Div(id="clock", className="clock")]),
-    html.Details(className="params", children=[
-        html.Summary("Paramètres de détection (configurables)"),
-        html.P("Cellules bleues modifiables. Une cellule vide désactive le contrôle correspondant.", className="muted"),
-        params_table,
-        html.Div(className="form-grid", children=[
-            field("Taille de fenêtre (mesures)", dcc.Input(id="win", type="number", min=1, max=100, step=1,
-                                                           value=DEFAULT_WINDOW, className="input", debounce=True)),
-            field("Mesure hors ordre temporel", dcc.Dropdown(
-                id="ordre", clearable=False, value="réordonner",
-                options=[{"label": "Conserver et réordonner", "value": "réordonner"},
-                         {"label": "Rejeter", "value": "rejeter"}])),
-            field("Silence", dcc.Checklist(
-                id="abs-sig", value=[], className="check",
-                options=[{"label": " Une donnée absente compte comme signal (anti-silence)", "value": "oui"}]))]),
-    ]),
-    html.Div(className="filters", children=[
-        html.Div(className="filter", children=[
-            html.Label("Capteur affiché"),
-            dcc.Dropdown(id="sensor", clearable=False, value="TEMP-01",
-                         options=[{"label": f"{k} — {m['nom']}", "value": k} for k, m in SENSORS.items()])])]),
-    dcc.Tabs(id="tabs", value="monitor", colors={"border": "#E2E8F0", "primary": "#1677FF", "background": "#F4F6FA"},
-             children=[dcc.Tab(label="Surveillance", value="monitor"),
-                       dcc.Tab(label="Qualité des données (Ex. 1)", value="quality"),
-                       dcc.Tab(label="Fenêtres (Ex. 2)", value="windows"),
-                       dcc.Tab(label="Alertes (Ex. 3-4)", value="alerts"),
-                       dcc.Tab(label="Comparaison (Ex. 4)", value="compare"),
-                       dcc.Tab(label="Rapport e-mail", value="report")]),
-    dcc.Loading(html.Div(id="tab-content", className="content")),
-    panel_report,
-])
-
-CTX_INPUTS = [Input("pos", "value"), Input("params", "data"), Input("win", "value"),
-              Input("ordre", "value"), Input("abs-sig", "value")]
-CTX_STATES = [State("pos", "value"), State("params", "data"), State("win", "value"),
-              State("ordre", "value"), State("abs-sig", "value")]
-
-
-# ---------------------------------------------------------------- Callbacks
-@app.callback(Output("pos", "value"), Output("tick", "disabled"),
-              Input("btn-replay", "n_clicks"), Input("btn-pause", "n_clicks"), Input("tick", "n_intervals"),
-              State("pos", "value"), State("tick", "disabled"), State("speed", "value"),
+@app.callback(Output("rg-msg", "children"), Input("btn-register", "n_clicks"),
+              State("rg-user", "value"), State("rg-email", "value"), State("rg-pass", "value"),
               prevent_initial_call=True)
-def control_replay(n_replay, n_pause, n_tick, pos, disabled, speed):
-    trig = ctx.triggered_id
-    if trig == "btn-replay":          # repart de zéro et rejoue
-        return 0, False
-    if trig == "btn-pause":
-        return no_update, not disabled
-    new = min(int(pos or 0) + int(speed or 1), N)
-    return new, new >= N              # s'arrête à la fin du jeu de données
+def register(n, username, email, password):
+    ok, msg = USERS.register(username, email, password)
+    return status(msg, ok)
 
 
-@app.callback(Output("clock", "children"), *CTX_INPUTS)
-def clock(pos, rows, win, ordre, abs_sig):
-    res, _ = compute(pos, rows, win, ordre, abs_sig)
-    return f"Mesure {res.n}/{N} · horloge : {fmt_ts(res.now)}"
+@app.callback(Output("session", "data", allow_duplicate=True), Input("btn-logout", "n_clicks"),
+              State("session", "data"), prevent_initial_call=True)
+def logout(n, token):
+    USERS.end_session(token)
+    return None
 
 
-@app.callback(Output("tab-content", "style"), Output("panel-report", "style"), Input("tabs", "value"))
-def toggle(tab):
-    show, hide = {"display": "block"}, {"display": "none"}
-    return (hide, show) if tab == "report" else (show, hide)
+@app.callback(Output("login-view", "style"), Output("main-view", "style"), Output("user-label", "children"),
+              Output("ctl-admin", "style"), Output("tabs", "children"), Output("tabs", "value"),
+              Input("session", "data"))
+def gate(token):
+    user = USERS.get_session(token)
+    if not user:
+        return {"display": "flex"}, {"display": "none"}, "", {"display": "none"}, [], "monitor"
+    admin = user["role"] == "admin"
+    label = f"{user['nom']} · {'administrateur' if admin else 'utilisateur'}"
+    return ({"display": "none"}, {"display": "block"}, label,
+            {"display": "flex"} if admin else {"display": "none"}, ui.tabs_for(user["role"]), "monitor")
 
 
-@app.callback(Output("tab-content", "children"), Input("tabs", "value"), Input("sensor", "value"), *CTX_INPUTS)
-def render_tab(tab, sensor, pos, rows, win, ordre, abs_sig):
-    if tab not in TABS:
-        return no_update
-    res, params = compute(pos, rows, win, ordre, abs_sig)
-    if res.clean.empty:
-        return html.Div("Aucune mesure reçue pour l'instant : cliquez sur « Rejouer » ou déplacez le curseur.",
-                        className="empty")
-    if tab == "quality":
-        return tab_quality(res, params, sensor, ordre or "réordonner")
-    if tab == "windows":
-        return tab_windows(res, params, sensor, max(int(win or DEFAULT_WINDOW), 1))
-    return TABS[tab](res, params, sensor)
+@app.callback(Output("snap", "data"), Output("session", "data", allow_duplicate=True),
+              Input("tick", "n_intervals"), State("snap", "data"), State("session", "data"),
+              prevent_initial_call=True)
+def tick(n, snap, token):
+    """Toutes les secondes : ne signale un changement que si le flux a réellement évolué."""
+    if not token:
+        return no_update, no_update
+    if not USERS.get_session(token):
+        return no_update, None            # session expirée -> retour à la page de connexion
+    new = {"v": STREAM.snapshot().version, "n": NOTIFIER.version}
+    return (no_update if snap == new else new), no_update
 
 
-@app.callback(Output("report-preview", "children"), *CTX_INPUTS)
-def preview(pos, rows, win, ordre, abs_sig):
-    res, _ = compute(pos, rows, win, ordre, abs_sig)
-    if res.clean.empty:
-        return "Aucune mesure reçue pour l'instant."
-    return build_report(res)["text"]
+@app.callback(Output("panel-monitor", "style"), Output("panel-quality", "style"), Output("panel-windows", "style"),
+              Output("panel-alerts", "style"), Output("panel-compare", "style"), Output("panel-admin", "style"),
+              Input("tabs", "value"))
+def toggle_panels(tab):
+    return tuple({"display": "block"} if tab == t else {"display": "none"}
+                 for t in ("monitor", "quality", "windows", "alerts", "compare", "admin"))
 
 
-@app.callback(Output("download", "data"), Input("btn-export", "n_clicks"), *CTX_STATES, prevent_initial_call=True)
-def export_journal(n_clicks, pos, rows, win, ordre, abs_sig):
-    res, _ = compute(pos, rows, win, ordre, abs_sig)
-    return dcc.send_string(journal_csv(res.journal) if len(res.journal) else "\ufeff", "journal_alertes.csv")
+# ---------------------------------------------------------------- Contrôle du flux (administrateur)
+@app.callback(Output("ctl-ack", "data"), Input("btn-replay", "n_clicks"), Input("btn-pause", "n_clicks"),
+              Input("speed", "value"), State("session", "data"), prevent_initial_call=True)
+def control(n_replay, n_pause, speed, token):
+    need_admin(token)
+    t = ctx.triggered_id
+    if t == "btn-replay":
+        STREAM.reset()
+    elif t == "btn-pause":
+        STREAM.toggle()
+    elif t == "speed":
+        STREAM.set_speed(speed)
+    return no_update
 
 
-@app.callback(Output("send-status", "children"), Input("btn-send", "n_clicks"),
-              State("r-to", "value"), State("r-email", "value"), State("r-pass", "value"),
-              State("r-smtp", "value"), State("r-port", "value"), *CTX_STATES,
-              prevent_initial_call=True, running=[(Output("btn-send", "disabled"), True, False)])
-def send(n_clicks, to, email, pwd, smtp_host, port, pos, rows, win, ordre, abs_sig):
-    missing = [n for n, v in (("destinataire", to), ("adresse d'envoi", email),
-                              ("mot de passe", pwd), ("serveur SMTP", smtp_host)) if not (v or "").strip()]
-    if missing:
-        return status("Champs manquants : " + ", ".join(missing) + ".", False)
-    res, _ = compute(pos, rows, win, ordre, abs_sig)
-    if res.clean.empty:
-        return status("Aucune mesure à rapporter : lancez d'abord le rejeu.", False)
-    try:
-        send_report({"email": email.strip(), "password": pwd, "smtp": smtp_host.strip(),
-                     "smtp_port": port or 587}, to, build_report(res))
-    except Exception as e:
-        return status(friendly(e), False)
-    return status(f"Rapport envoyé à {to}.", True)
+@app.callback(Output("clock", "children"), Output("progress-bar", "style"), Output("btn-pause", "children"),
+              Input("snap", "data"), Input("session", "data"))
+def clock(snap, token):
+    need_user(token)
+    s = STREAM.snapshot()
+    text = f"Mesures reçues {s.pos}/{STREAM.N}"
+    if not s.res.clean.empty:
+        text += f" · horloge {vw.fmt_ts(s.res.now)}"
+    label = "Terminé" if s.pos >= STREAM.N else ("Pause" if s.running else "Reprendre")
+    return text, {"width": f"{s.pos / STREAM.N * 100:.1f}%"}, label
+
+
+# ---------------------------------------------------------------- Panneaux de données (mise à jour des valeurs seulement)
+MON_OUT = (kpi_outputs(ui.MON_KPIS)
+           + [o for sid in SENSORS for o in (Output(f"sc-{sid}", "className"), Output(f"sc-{sid}-v", "children"),
+                                             Output(f"sc-{sid}-s", "children"), Output(f"sc-{sid}-b", "children"))]
+           + [Output("m-detail-title", "children"), Output("fig-detail", "figure"), Output("tbl-active", "data")])
+
+
+@app.callback(*MON_OUT, Input("snap", "data"), Input("tabs", "value"), Input("sensor-m", "value"),
+              Input("session", "data"))
+def update_monitor(snap, tab, sensor, token):
+    if tab != "monitor":
+        raise PreventUpdate
+    need_user(token)
+    s = STREAM.snapshot()
+    res, params = s.res, s.settings["params"]
+    kept = int(res.validated["kept"].sum()) if len(res.validated) else 0
+    active = res.journal[res.journal["statut"] == "en cours"]
+    kpis = flat(K(f"{res.n} / {STREAM.N}"), K(kept), K(res.n - kept, res.n - kept > 0),
+                K(len(active), len(active) > 0), K(len(res.journal)))
+    cards = []
+    for r in pl.sensor_states(res).itertuples():
+        if "silence" in r.alertes:
+            cls, badge = "scard silent", "SILENCE"
+        elif r.alertes:
+            cls, badge = "scard alert", "ALERTE : " + ", ".join(r.alertes)
+        else:
+            cls, badge = "scard ok", "OK"
+        cards += [cls, vw.fmt_num(r.derniere_valeur, r.unite),
+                  f"dernier signal {vw.fmt_ts(r.dernier_signal)}", badge]
+    fig = ch.sensor_detail(res, sensor, params) if len(res.clean) else ch.empty_fig("En attente de mesures…")
+    return kpis + cards + [f"{sensor} — {SENSORS[sensor]['nom']}", fig, vw.journal_rows(active)]
+
+
+QUAL_OUT = (kpi_outputs(ui.Q_KPIS) + [Output("tbl-controls", "data")]
+            + [o for k in vw.ANOMALY_KEYS for o in (Output(f"anom-card-{k}", "style"), Output(f"anom-title-{k}", "children"),
+                                                   Output(f"anom-tbl-{k}", "data"))])
+
+
+@app.callback(*QUAL_OUT, Input("snap", "data"), Input("tabs", "value"), Input("session", "data"))
+def update_quality(snap, tab, token):
+    if tab != "quality":
+        raise PreventUpdate
+    need_user(token)
+    s = STREAM.snapshot()
+    v = s.res.validated
+    kept = int(v["kept"].sum()) if len(v) else 0
+    kpis = flat(K(len(v)), K(kept), K(len(v) - kept, len(v) - kept > 0),
+                K(int((v["kept"] & v["absent"]).sum()) if len(v) else 0),
+                K(int((v["kept"] & (v["value"] == 0)).sum()) if len(v) else 0))
+    groups = vw.anomaly_groups(v)
+    cards = []
+    for k in vw.ANOMALY_KEYS:
+        rows = groups[k]
+        cards += [{"display": "block"} if rows else {"display": "none"},
+                  f"{ui.ANOMALY_TITLES[k]} — {len(rows)} anomalie(s)", rows]
+    return kpis + [vw.control_rows(v, s.settings["ordre"])] + cards
+
+
+@app.callback(Output("w-title", "children"), Output("fig-windows", "figure"), Output("tbl-windows", "data"),
+              Input("snap", "data"), Input("tabs", "value"), Input("sensor-w", "value"), Input("session", "data"))
+def update_windows(snap, tab, sensor, token):
+    if tab != "windows":
+        raise PreventUpdate
+    need_user(token)
+    res = STREAM.snapshot().res
+    fig = ch.windows_chart(res, sensor) if len(res.clean) else ch.empty_fig("En attente de mesures…")
+    return (f"{sensor} — moyenne et étendue min–max par fenêtre", fig,
+            vw.window_rows(res.windows[res.windows["capteur"] == sensor]))
+
+
+ALERT_OUT = kpi_outputs(ui.A_KPIS) + [Output("tbl-journal", "data"), Output("tbl-params-ro", "data")]
+
+
+@app.callback(*ALERT_OUT, Input("snap", "data"), Input("tabs", "value"), Input("session", "data"))
+def update_alerts(snap, tab, token):
+    if tab != "alerts":
+        raise PreventUpdate
+    need_user(token)
+    s = STREAM.snapshot()
+    j = s.res.journal
+    n = lambda t: int((j["type"] == t).sum())  # noqa: E731
+    opened = int((j["statut"] == "en cours").sum())
+    return flat(K(len(j)), K(n("seuil")), K(n("variation")), K(n("silence")), K(opened, opened > 0)) + [
+        vw.journal_rows(j), vw.params_ro_rows(s.settings["params"])]
+
+
+@app.callback(Output("fig-cmp-trend", "figure"), Output("fig-cmp-alerts", "figure"),
+              Input("snap", "data"), Input("tabs", "value"), Input("cmp-sensors", "value"), Input("session", "data"))
+def update_compare(snap, tab, sensors, token):
+    if tab != "compare":
+        raise PreventUpdate
+    need_user(token)
+    res = STREAM.snapshot().res
+    return ch.compare_trend(res, sensors), ch.compare_alerts(res, sensors)
+
+
+@app.callback(Output("download", "data"), Input("btn-export", "n_clicks"), State("session", "data"),
+              prevent_initial_call=True)
+def export_journal(n, token):
+    need_user(token)
+    j = STREAM.snapshot().res.journal
+    return dcc.send_string(journal_csv(j) if len(j) else "\ufeff", "journal_alertes.csv")
+
+
+# ---------------------------------------------------------------- Administration
+@app.callback(Output("adm-params", "data"), Output("adm-win", "value"), Output("adm-ordre", "value"),
+              Output("adm-abs", "value"), Output("adm-notif-rec", "value"),
+              Output("adm-smtp-email", "value"), Output("adm-smtp-server", "value"), Output("adm-smtp-port", "value"),
+              Output("tbl-users", "data"), Output("adm-user", "options"),
+              Input("tabs", "value"), Input("session", "data"))
+def admin_fill(tab, token):
+    if tab != "admin":
+        raise PreventUpdate
+    need_admin(token)
+    cfg, smtp = SETTINGS.get(), NOTIFIER.smtp() or {}
+    users = USERS.list_users()
+    return (vw.params_edit_rows(cfg["params"]), cfg["window"], cfg["ordre"],
+            ["oui"] if cfg["abs_sig"] else [], ["oui"] if cfg["notify_recovery"] else [],
+            smtp.get("email", ""), smtp.get("smtp", ""), smtp.get("smtp_port", 587),
+            vw.users_rows(users), [{"label": f"{u['username']} ({u['statut']})", "value": u["username"]} for u in users])
+
+
+@app.callback(Output("adm-settings-msg", "children"), Input("btn-save-settings", "n_clicks"),
+              State("adm-params", "data"), State("adm-win", "value"), State("adm-ordre", "value"),
+              State("adm-abs", "value"), State("adm-notif-rec", "value"), State("session", "data"),
+              prevent_initial_call=True)
+def save_settings(n, rows, win, ordre, abs_sig, notif_rec, token):
+    need_admin(token)
+    SETTINGS.update(params=params_from_rows(rows, SETTINGS.get()["params"]), window=win or 10, ordre=ordre,
+                    abs_sig=bool(abs_sig), notify_recovery=bool(notif_rec))
+    return status("Paramètres enregistrés et appliqués à tous les utilisateurs.", True)
+
+
+@app.callback(Output("adm-email", "value"), Output("adm-sensors", "value"), Output("adm-user-info", "children"),
+              Output("adm-newpass", "value"),
+              Input("adm-user", "value"), State("session", "data"))
+def user_select(username, token):
+    need_admin(token)
+    u = USERS.get_user(username) if username else None
+    if not u:
+        return "", [], "", ""
+    return u["email"], u["alert_sensors"], f"Rôle : {u['role']} · Statut : {u['statut']}", ""
+
+
+@app.callback(Output("adm-user-msg", "children"), Output("tbl-users", "data", allow_duplicate=True),
+              Output("adm-user", "options", allow_duplicate=True), Output("adm-user", "value"),
+              Input("btn-user-save", "n_clicks"), Input("btn-user-accept", "n_clicks"),
+              Input("btn-user-refuse", "n_clicks"), Input("btn-user-delete", "n_clicks"),
+              State("adm-user", "value"), State("adm-email", "value"), State("adm-sensors", "value"),
+              State("adm-newpass", "value"), State("session", "data"), prevent_initial_call=True)
+def user_actions(n1, n2, n3, n4, username, email, sensors, newpass, token):
+    need_admin(token)
+    if not username:
+        return status("Choisissez d'abord un utilisateur.", False), no_update, no_update, no_update
+    t = ctx.triggered_id
+    if t == "btn-user-save":
+        ok, msg = USERS.update_user(username, email=email or "", alert_sensors=sensors or [], password=newpass or None)
+    elif t == "btn-user-accept":
+        ok, msg = USERS.set_status(username, "accepté")
+    elif t == "btn-user-refuse":
+        ok, msg = USERS.set_status(username, "refusé")
+    else:
+        ok, msg = USERS.delete_user(username)
+    users = USERS.list_users()
+    return (status(msg, ok), vw.users_rows(users),
+            [{"label": f"{u['username']} ({u['statut']})", "value": u["username"]} for u in users],
+            None if (t == "btn-user-delete" and ok) else no_update)
+
+
+@app.callback(Output("adm-smtp-msg", "children"), Input("btn-smtp-save", "n_clicks"), Input("btn-smtp-test", "n_clicks"),
+              State("adm-smtp-email", "value"), State("adm-smtp-pass", "value"), State("adm-smtp-server", "value"),
+              State("adm-smtp-port", "value"), State("adm-test-to", "value"), State("session", "data"),
+              prevent_initial_call=True)
+def smtp_actions(n1, n2, email, pwd, server_, port, test_to, token):
+    need_admin(token)
+    if ctx.triggered_id == "btn-smtp-save":
+        if not (email or "").strip() or not (server_ or "").strip():
+            return status("Renseignez l'adresse d'envoi et le serveur SMTP.", False)
+        NOTIFIER.set_smtp(email, pwd, server_, port)
+        return status("Paramètres SMTP enregistrés (conservés en mémoire tant que le serveur tourne).", True)
+    if not (test_to or "").strip():
+        return status("Indiquez l'adresse du destinataire du test.", False)
+    ok, msg = NOTIFIER.send_test(test_to.strip())
+    return status(msg, ok)
+
+
+@app.callback(Output("tbl-notif", "data"), Output("adm-smtp-state", "children"),
+              Output("tbl-users", "data", allow_duplicate=True),
+              Output("adm-user", "options", allow_duplicate=True),
+              Input("snap", "data"), Input("tabs", "value"), Input("session", "data"),
+              State("adm-user", "options"), prevent_initial_call=True)
+def admin_live(snap, tab, token, current_options):
+    """Historique des envois et demandes d'accès : se met à jour seul."""
+    if tab != "admin":
+        raise PreventUpdate
+    need_admin(token)
+    cfg = NOTIFIER.smtp()
+    state = (f"Envoi automatique actif (compte {cfg['email']})." if NOTIFIER.configured()
+             else "Envoi automatique inactif : renseignez le SMTP ci-dessous (ou les variables d'environnement).")
+    users = USERS.list_users()
+    options = [{"label": f"{u['username']} ({u['statut']})", "value": u["username"]} for u in users]
+    return (vw.notif_rows(NOTIFIER.log_rows()), state, vw.users_rows(users),
+            no_update if options == current_options else options)
+
+
+def free_port(start=8050, tries=20):
+    """Premier port sur lequel personne n'écoute (évite de retomber sur une ancienne instance)."""
+    for port in range(start, start + tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    raise RuntimeError(f"Aucun port libre entre {start} et {start + tries - 1}")
 
 
 if __name__ == "__main__":
+    STREAM.start()                  # les mesures arrivent en continu, côté serveur
+    port = free_port()
+    if port != 8050:
+        print("\n>>> ATTENTION : le port 8050 est déjà utilisé (une ancienne version tourne encore).")
+    print(f">>> Cette version est disponible sur  http://127.0.0.1:{port}\n")
     run = app.run if hasattr(app, "run") else app.run_server  # compat. Dash 2.x / 3.x
-    run(debug=True)
+    run(debug=True, use_reloader=False, port=port)  # use_reloader=False : un seul flux, pas d'e-mails en double
