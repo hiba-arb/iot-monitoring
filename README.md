@@ -25,20 +25,17 @@ Tests (sans Dash) : `python -m unittest -v`
   - onglet **Administration** : seuils, variation max, délai de silence, taille de fenêtre ;
   - acceptation / refus / suppression des utilisateurs (un nouveau venu fait une « Demande d'accès » depuis la page de connexion) ;
   - choix, pour chaque utilisateur, des capteurs dont il reçoit les alertes par e-mail ;
-  - état réel de l'envoi et historique des e-mails (config SMTP dans `data/smtp.json`).
+  - état de l'envoi et historique des e-mails (config SMTP dans `data/smtp.json`).
 
 ## E-mails automatiques
-Dès qu'une alerte s'ouvre, un e-mail **réel** part tout seul aux utilisateurs acceptés abonnés à ce capteur
-(et au retour à la normale si l'option est cochée). Chaque événement n'est envoyé qu'une fois.
-La configuration se fait uniquement dans **`data/smtp.json`** (persistant, ignoré par Git) :
-`email`, `password` (mot de passe d'application), `smtp`, `smtp_port`, puis relancer `python app.py`.
-Alternativement : variables d'environnement `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, `SMTP_SERVER`, `SMTP_PORT`.
+Dès qu'une alerte s'ouvre, un e-mail part aux utilisateurs acceptés abonnés à ce capteur
+(et au retour à la normale si l'option est cochée), une seule fois par événement.
+Pour activer l'envoi, remplir `data/smtp.json` (ignoré par Git) : `email`, `password`
+(mot de passe d'application), `smtp`, `smtp_port`, puis relancer `python app.py`.
+On peut aussi utiliser les variables `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, `SMTP_SERVER`, `SMTP_PORT`.
 
-L'onglet Administration affiche l'état réel (*actif* / *inactif*) et l'**historique des envois** :
-« Envoyé » n'apparaît que si le serveur SMTP a effectivement accepté le message, sinon « Échec : … »
-ou « Non envoyé : SMTP non configuré ».
-« Rejouer » repart de zéro et renvoie les e-mails des alertes qui se reproduisent.
+L'onglet Administration affiche l'état de l'envoi et l'historique (Envoyé, Échec, Non envoyé).
+« Rejouer » repart de zéro et renvoie les alertes qui se reproduisent.
 
-## Photo d'usine de la page de connexion
-Une illustration est fournie (assets/usine.svg). Pour une vraie photo : remplacez `usine.svg` dans `assets/`,
-ou ajoutez `url("usine.jpg")` avant `url("usine.svg")` dans `.login-page` de `assets/style.css`.
+## Photo de la page de connexion
+Une illustration est fournie (`assets/usine.svg`). Pour utiliser une photo, remplacez ce fichier par votre image.

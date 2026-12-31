@@ -332,7 +332,7 @@ def user_actions(n1, n2, n3, n4, username, email, sensors, newpass, token):
               Input("snap", "data"), Input("tabs", "value"), Input("session", "data"),
               State("adm-user", "options"), prevent_initial_call=True)
 def admin_live(snap, tab, token, current_options):
-    """Historique des envois réels et demandes d'accès : se met à jour seul."""
+    """Historique des envois et demandes d'accès : se met à jour seul."""
     if tab != "admin":
         raise PreventUpdate
     need_admin(token)

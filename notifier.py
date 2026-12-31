@@ -19,7 +19,7 @@ SMTP_FILE = Path(__file__).parent / "data" / "smtp.json"
 
 
 def file_smtp():
-    """Configuration SMTP persistante dans data/smtp.json (champs vides = inactif)."""
+    """Lit la configuration SMTP dans data/smtp.json."""
     try:
         cfg = json.loads(SMTP_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -98,7 +98,7 @@ class Notifier:
         self._q = queue.Queue()
         self._worker = None
 
-    # -- configuration SMTP : interface (mémoire) > data/smtp.json > variables d'environnement
+    # -- configuration SMTP
     def smtp(self):
         return self._cfg or file_smtp() or env_smtp()
 
